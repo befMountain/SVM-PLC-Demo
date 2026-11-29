@@ -572,7 +572,111 @@ public:
   }
 };
 
+
 PLCController plc;
+
+// Pressure regulation: all I/O is performed by plcPollTask(), sharing the
+// existing PLC serial mutex and background poll cycle.
+static bool pressureValveState = false;
+static bool pressureValveStateKnown = false;
+
+bool writePressureValve(bool open) {
+  if (!plc.isConnected()) {
+    pressureValveStateKnown = false;
+    return false;
+  }
+
+  String command = String("SET 0 5 ") + (open ? "1" : "0");
+  String response = plc.sendCommand(command, SET_COMMAND_TIMEOUT);
+  if (response.length() == 0 || response.startsWith("ERROR")) {
+    pressureValveStateKnown = false;
+    Serial.println("[PRESSURE] DO5 command failed: " + response);
+    return false;
+  }
+
+  pressureValveState = open;
+  pressureValveStateKnown = true;
+  Serial.println(String("[PRESSURE] Valve ") + (open ? "ON" : "OFF"));
+  return true;
+}
+
+bool parsePressureValue(String value, float& parsed) {
+  value.trim();
+  if (value.length() == 0) return false;
+  char* end = nullptr;
+  parsed = strtof(value.c_str(), &end);
+  return end != value.c_str() && end != nullptr && *end == '\0' && isfinite(parsed);
+}
+
+void updatePressureValveControl(bool queryOk, const String& valuesData,
+                                const std::vector<String>& moduleNames) {
+  if (!plc.isConnected()) {
+    pressureValveStateKnown = false;
+    pressureValveState = false;
+    return;
+  }
+
+  bool sensorValid = queryOk;
+  float pressure1 = 0.0f;
+  float pressure2 = 0.0f;
+  bool pressureModuleFound = false;
+
+  if (sensorValid) {
+    int pressureModuleId = -1;
+    for (size_t i = 0; i < moduleNames.size(); ++i) {
+      String name = moduleNames[i];
+      name.toUpperCase();
+      if (name.startsWith("AI2_P")) {
+        pressureModuleId = (int)i;
+        break;
+      }
+    }
+
+    std::vector<String> valueLines;
+    int pos = 0;
+    while (pos < valuesData.length()) {
+      int end = valuesData.indexOf('\n', pos);
+      if (end < 0) end = valuesData.length();
+      String line = valuesData.substring(pos, end);
+      line.replace("\r", "");
+      line.trim();
+      pos = end + 1;
+      if (line.length() > 0 && line != ">") valueLines.push_back(line);
+    }
+
+    // The first non-empty line is the PLC timestamp; following lines map to LIST IDs.
+    if (pressureModuleId >= 0 && pressureModuleId + 1 < (int)valueLines.size()) {
+      String pressureLine = valueLines[pressureModuleId + 1];
+      int tab = pressureLine.indexOf('\t');
+      if (tab >= 0) {
+        String first = pressureLine.substring(0, tab);
+        String second = pressureLine.substring(tab + 1);
+        int nextTab = second.indexOf('\t');
+        if (nextTab >= 0) second = second.substring(0, nextTab);
+        pressureModuleFound = parsePressureValue(first, pressure1) &&
+                              parsePressureValue(second, pressure2);
+      }
+    }
+    sensorValid = pressureModuleFound;
+  }
+
+  // Any invalid/missing sensor data is fail-safe OFF.
+  bool desiredState = false;
+  if (sensorValid) {
+    if (pressure1 > 100.0f || pressure2 > 100.0f) {
+      desiredState = true;
+    } else if (pressure1 < 50.0f && pressure2 < 50.0f) {
+      desiredState = false;
+    } else {
+      // Hysteresis band: retain the last confirmed state; after restart default OFF.
+      desiredState = pressureValveStateKnown ? pressureValveState : false;
+    }
+  }
+
+  if (!pressureValveStateKnown || desiredState != pressureValveState) {
+    writePressureValve(desiredState);
+  }
+}
 
 bool extractPlcSerialFromIdn(const String& response) {
   if (response.length() == 0) {
@@ -1344,6 +1448,10 @@ void plcPollTask(void* parameter) {
     if (!wasConnected) {
       wasConnected = true;
       needList = true;
+      // Establish the safe output state before reading sensors after every connect/reconnect.
+      pressureValveState = false;
+      pressureValveStateKnown = false;
+      writePressureValve(false);
     }
 
     if (needList) {
@@ -1430,6 +1538,10 @@ void plcPollTask(void* parameter) {
       }
       xSemaphoreGive(plcSnapshotMutex);
     }
+
+    // Apply the pressure hysteresis using the same successful PLC poll snapshot.
+    // Failed queries and invalid/missing pressure channels force DO5 OFF.
+    updatePressureValveControl(ok, valuesData, moduleNames);
 
     // pacing: fixed period, but always a short pause for web requests
     TickType_t gap = pdMS_TO_TICKS(PLC_POLL_MIN_GAP_MS);
